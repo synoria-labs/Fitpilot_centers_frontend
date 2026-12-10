@@ -9,13 +9,27 @@ from PySide6.QtWidgets import (
 
 
 class OpenCashSessionDialog(QDialog):
-    def __init__(self, parent=None) -> None:
+    """Ask for the opening float.
+
+    ``message``/``confirm_text`` let a caller explain why the caja is needed
+    (e.g. the POS asking to open it right before a cash charge).
+    """
+
+    def __init__(
+        self,
+        parent=None,
+        *,
+        message: Optional[str] = None,
+        confirm_text: Optional[str] = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Abrir caja")
         self.setMinimumWidth(360)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("Abre la caja con el efectivo inicial en el cajón."))
+        intro = QLabel(message or "Abre la caja con el efectivo inicial en el cajón.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
 
         form = QFormLayout()
         self.float_input = QDoubleSpinBox()
@@ -31,7 +45,7 @@ class OpenCashSessionDialog(QDialog):
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Abrir caja")
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(confirm_text or "Abrir caja")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

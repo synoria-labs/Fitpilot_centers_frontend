@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtGui import QPalette
 
 from ...controllers.members_controller import MembersController
+from ...controllers.new_subscription_controller import NewSubscriptionController
 from ...core import container, get_logger
 from ...viewmodels.members_state import (
     BasicInfoPayload,
@@ -38,11 +39,18 @@ from ...viewmodels.members_state import (
     MemberSummary,
 )
 from ..dialogs.admin_password_dialog import AdminPasswordDialog
+from ..dialogs.new_subscription_dialog import NewSubscriptionDialog
 from ..dialogs.reschedule_standing_booking_dialog import RescheduleStandingBookingDialog
 from ..widgets.pos_checkout_panel import PosCheckoutPanel
 from .members.member_detail_card import MemberDetailCard
 from .members.member_table_widget import MemberTableWidget
-from ...utils.dialog_helpers import show_error, show_info, show_warning, show_yes_no_cancel
+from ...utils.dialog_helpers import (
+    show_confirmation,
+    show_error,
+    show_info,
+    show_warning,
+    show_yes_no_cancel,
+)
 
 
 logger = get_logger(__name__)
@@ -53,7 +61,6 @@ class MembersTab(QWidget):
 
     search_requested = Signal(str)
     member_selected = Signal(int)
-    new_member_requested = Signal()
     renew_members_requested = Signal(int)
     renewal_submitted = Signal(dict)
 
@@ -140,8 +147,10 @@ class MembersTab(QWidget):
         self.walkin_button.setObjectName("actionButton")
         toolbar_layout.addWidget(self.walkin_button)
 
-        # POS actions require the operate_pos capability.
+        # POS actions require the operate_pos capability. The alta is charged in
+        # "Cobrar" too (like the renewal), so it needs the POS as well.
         if not self._can_pos:
+            self.new_button.setVisible(False)
             self.renew_button.setVisible(False)
             self.walkin_button.setVisible(False)
 
@@ -230,8 +239,7 @@ class MembersTab(QWidget):
 
     def _connect_signals(self) -> None:
         self.search_input.textChanged.connect(self._on_search_text_changed)
-        self.new_button.clicked.connect(self.new_member_requested.emit)
-        self.new_member_requested.connect(self.controller.handle_new_member_request)
+        self.new_button.clicked.connect(self._on_new_member_clicked)
         self.renew_button.clicked.connect(self._on_renew_clicked)
         self.walkin_button.clicked.connect(self._on_walkin_clicked)
         # The toolbar "Renovar suscripción" is redundant with the in-panel
@@ -571,6 +579,49 @@ class MembersTab(QWidget):
         self._show_member_card()  # expand immediately if the panel was collapsed
         self.right_tabs.setCurrentWidget(self.checkout_panel)
         self.checkout_panel.start_renewal()
+
+    @Slot()
+    def _on_new_member_clicked(self) -> None:
+        """Route the alta through the POS checkout, exactly like the renewal.
+
+        The dialog only collects the socio + plan/clase/lugar and returns a
+        ``membership_new`` line; the charge happens in "Cobrar" (``createSale``),
+        which asks to open the caja for cash, ties the sale to the open caja and
+        makes it show in the corte. The new socio has no id until the sale
+        commits, so the cart starts without a socio and the backend links the
+        ticket to the person it creates.
+        """
+        if self._loading or self.checkout_panel is None:
+            return
+        if self.checkout_panel.has_cart_items() and not show_confirmation(
+            self,
+            "Hay un cobro en curso en «Cobrar».\n\n"
+            "¿Descartarlo para registrar el alta del nuevo socio?",
+            title="Nuevo socio",
+            ok_text="Descartar y continuar",
+        ):
+            return
+
+        controller = NewSubscriptionController(
+            members_service=self.members_service,
+            standing_bookings_service=self.standing_bookings_service,
+            parent=self,
+        )
+        try:
+            dialog = NewSubscriptionDialog(controller=controller, parent=self)
+            line = dialog.get_line() if dialog.exec() else {}
+        finally:
+            controller.cleanup()
+            controller.deleteLater()
+        if not line:
+            return
+
+        self.member_table.clearSelection()  # -> _apply_member_selection(None)
+        self.checkout_panel.set_member(None)
+        self.checkout_panel.start_new_member_sale(line)
+        self._show_member_card()
+        self.right_tabs.setCurrentWidget(self.checkout_panel)
+        self._update_action_buttons()
 
     @Slot(int)
     def _on_reschedule_requested(self, member_id: int) -> None:

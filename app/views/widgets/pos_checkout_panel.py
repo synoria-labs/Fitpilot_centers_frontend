@@ -2,7 +2,12 @@
 
 Extracted from the former Punto de Venta tab so it can be embedded inside the
 Socios tab. The member is set from outside via ``set_member`` (no internal
-search). Walk-in sales use ``set_member(None)``.
+search). Walk-in sales use ``set_member(None)``; the alta of a new socio is a
+walk-in cart seeded with a ``membership_new`` line (``start_new_member_sale``).
+
+Charging cash needs an open caja (the backend refuses otherwise, and only sales
+tied to a caja count in its corte), so ``_on_charge`` checks the caja first and
+offers to open it right there instead of failing.
 """
 from __future__ import annotations
 
@@ -22,9 +27,18 @@ from ...utils.dialog_helpers import show_error, show_info
 from ...utils.qt_helpers import (
     PAYMENT_METHOD_OPTIONS, get_combo_selected_data, populate_payment_methods,
 )
+from ..dialogs.open_cash_session_dialog import OpenCashSessionDialog
 from ..dialogs.pos_product_line_dialog import PosProductLineDialog
 
 logger = get_logger(__name__)
+
+
+# Same set the backend's corte counts as cash (incl. the legacy Spanish value).
+_CASH_METHODS = {"cash", "efectivo"}
+
+
+def _is_cash(method: Any) -> bool:
+    return str(method or "").strip().lower() in _CASH_METHODS
 
 
 def _money(v: Any) -> str:
@@ -76,15 +90,20 @@ class PosCheckoutPanel(QWidget):
         if new_id != cur_id:
             self._reset_sale()
         self._current_member = member
-        if member:
-            self.member_header.setText(f"Cobrando a: {member.get('full_name') or 'Socio'}")
-            self.renew_btn.setEnabled(True)
-        else:
-            self.member_header.setText("Venta de mostrador (sin socio)")
-            self.renew_btn.setEnabled(False)
+        self.renew_btn.setEnabled(bool(member))
+        self._refresh_member_header()
 
     def reset(self) -> None:
         self._reset_sale()
+
+    def start_new_member_sale(self, line: Dict[str, Any]) -> None:
+        """Start a cart (without socio) with the alta line of a new socio.
+
+        The person does not exist until the sale commits; the backend links the
+        ticket to the socio it creates from this ``membership_new`` line.
+        """
+        self._reset_sale()
+        self._add_line(line)
 
     def start_renewal(self) -> None:
         """Trigger the renewal line dialog (used by the Socios toolbar button)."""
@@ -205,23 +224,34 @@ class PosCheckoutPanel(QWidget):
         self.controller.admin_authorization_required.connect(self._on_admin_authorization_required)
         self.controller.loading_changed.connect(self._on_loading)
 
+    def _refresh_member_header(self) -> None:
+        if self._current_member:
+            text = f"Cobrando a: {self._current_member.get('full_name') or 'Socio'}"
+        else:
+            alta = next((l for l in self._lines if l.get("line_type") == "membership_new"), None)
+            if alta:
+                text = f"Alta de socio: {alta.get('full_name') or 'nuevo socio'}"
+            else:
+                text = "Venta de mostrador (sin socio)"
+        self.member_header.setText(text)
+
     # ------------------------------------------------------------------ caja banner / products
     def _refresh_caja_banner(self) -> None:
-        def on_ok(session):
-            if session:
-                self.caja_banner.setText("🟢 Caja abierta")
-                self.caja_banner.setStyleSheet("color: #2ecc71; font-size: 12px;")
-            else:
-                self.caja_banner.setText("⚪ Caja cerrada — abre la caja para cobrar en efectivo")
-                self.caja_banner.setStyleSheet("color: #e67e22; font-size: 12px;")
-
         start_authenticated_operation(
             service=self._cash_service,
             method_name="get_open_cash_session",
             parent=self,
-            on_success=on_ok,
+            on_success=lambda session: self._set_caja_banner(bool(session)),
             on_error=lambda err: logger.warning("No se pudo leer estado de caja: %s", err),
         )
+
+    def _set_caja_banner(self, is_open: bool) -> None:
+        if is_open:
+            self.caja_banner.setText("🟢 Caja abierta")
+            self.caja_banner.setStyleSheet("color: #2ecc71; font-size: 12px;")
+        else:
+            self.caja_banner.setText("⚪ Caja cerrada — abre la caja para cobrar en efectivo")
+            self.caja_banner.setStyleSheet("color: #e67e22; font-size: 12px;")
 
     def _load_products(self) -> None:
         def on_ok(products):
@@ -336,6 +366,7 @@ class PosCheckoutPanel(QWidget):
             amount_item = QTableWidgetItem(_money(self._line_total(line)))
             amount_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.cart_table.setItem(i, 1, amount_item)
+        self._refresh_member_header()
 
     # ------------------------------------------------------------------ tenders
     def _on_add_tender(self) -> None:
@@ -397,8 +428,84 @@ class PosCheckoutPanel(QWidget):
         if self._paid() + 0.01 < self._total():
             show_error(self, "El pago es menor al total.", title="POS")
             return
+        if any(_is_cash(t.get("method")) for t in self._tenders):
+            self._charge_after_caja_check()
+        else:
+            self._finalize()
+
+    def _finalize(self) -> None:
         person_id = self._current_member.get("id") if self._current_member else None
         self.controller.finalize_sale(self._lines, self._tenders, person_id, None)
+
+    # ------------------------------------------------------------------ caja before cash
+    def _charge_after_caja_check(self) -> None:
+        """Cash needs an open caja: check it now (it may have changed since the banner)."""
+        self.charge_btn.setEnabled(False)
+        start_authenticated_operation(
+            service=self._cash_service,
+            method_name="get_open_cash_session",
+            parent=self,
+            on_success=self._on_caja_checked,
+            on_error=self._on_caja_check_failed,
+        )
+
+    def _on_caja_checked(self, session: Any) -> None:
+        self._set_caja_banner(bool(session))
+        if session:
+            self._finalize()
+            return
+        self._recompute()  # re-enable "Cobrar" while the caja gets opened
+        self._offer_open_caja()
+
+    def _on_caja_check_failed(self, error: str) -> None:
+        self._recompute()
+        show_error(self, error or "No se pudo revisar si la caja está abierta.", title="Caja")
+
+    def _can_open_caja(self) -> bool:
+        try:
+            return bool(container.get("auth_service").has_capability("manage_cash_session"))
+        except Exception:  # noqa: BLE001 - the backend still has the final word
+            return True
+
+    def _offer_open_caja(self) -> None:
+        if not self._can_open_caja():
+            show_error(
+                self,
+                "La caja está cerrada y tu usuario no puede abrirla.\n\n"
+                "Pide a un encargado que abra la caja o cobra con otro método.",
+                title="Caja cerrada",
+            )
+            return
+        dialog = OpenCashSessionDialog(
+            self,
+            message="La caja está cerrada. Para cobrar en efectivo ábrela con el efectivo inicial del cajón.",
+            confirm_text="Abrir caja y cobrar",
+        )
+        if not dialog.exec():
+            return
+        data = dialog.get_data()
+        self.charge_btn.setEnabled(False)
+        start_authenticated_operation(
+            service=self._cash_service,
+            method_name="open_cash_session",
+            parent=self,
+            on_success=self._on_caja_opened,
+            on_error=self._on_caja_open_failed,
+            opening_float=data["opening_float"],
+            notes=data["notes"],
+        )
+
+    def _on_caja_opened(self, result: Any) -> None:
+        if not (isinstance(result, dict) and result.get("success")):
+            message = result.get("message") if isinstance(result, dict) else None
+            self._on_caja_open_failed(message or "No se pudo abrir la caja.")
+            return
+        self._set_caja_banner(True)
+        self._finalize()
+
+    def _on_caja_open_failed(self, error: str) -> None:
+        self._recompute()
+        show_error(self, error or "No se pudo abrir la caja.", title="Caja")
 
     def _reset_sale(self) -> None:
         self._lines = []

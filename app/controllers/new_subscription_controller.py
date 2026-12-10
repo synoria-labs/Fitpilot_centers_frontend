@@ -3,16 +3,9 @@
 from datetime import date, datetime, time
 from typing import Any, Dict, Optional
 
-from PySide6.QtCore import QDate, QObject, Signal, Slot
+from PySide6.QtCore import QDate, QObject, Slot
 
 from ..core.logging import get_logger
-from ..models.base import (
-    ClassTemplate,
-    Member,
-    MembershipSubscription,
-    Payment,
-    Seat,
-)
 from ..threads.authenticated_operations import AuthenticatedOperation
 from .base_subscription_controller import BaseSubscriptionController
 
@@ -20,16 +13,15 @@ logger = get_logger(__name__)
 
 class NewSubscriptionController(BaseSubscriptionController):
     """
+    Alimenta NewSubscriptionDialog (alta de socio):
     - Carga planes y plantillas de clase
     - Calcula la primera ocurrencia (fecha real) en base a start_date + weekday del template
     - Consulta lugares disponibles para esa fecha real
-    - Crea la inscripción (miembro + suscripción + pago)
-    - Crea el standing booking con el rango de la suscripción
-    """
 
-    # Additional signals specific to new subscriptions
-    enrollment_success = Signal(dict)
-    enrollment_error = Signal(str)
+    Ya no crea la inscripción: el diálogo devuelve una línea ``membership_new`` y
+    el POS la cobra con ``createSale`` (persona + suscripción + reservas fijas +
+    pago, ligado a la caja abierta), igual que la renovación.
+    """
 
     def __init__(
         self,
@@ -41,11 +33,6 @@ class NewSubscriptionController(BaseSubscriptionController):
 
         # Operaciones específicas de nuevas suscripciones
         self._current_operation: Optional[AuthenticatedOperation] = None
-
-        # Entidades creadas tras enrollment
-        self.created_member: Optional[Member] = None
-        self.created_subscription: Optional[MembershipSubscription] = None
-        self.created_payment: Optional[Payment] = None
 
     # ---------------------------
     # Utilidades (now using base class methods)
@@ -73,71 +60,6 @@ class NewSubscriptionController(BaseSubscriptionController):
     # ---------------------------
     # Note: refresh_seats now inherited from BaseSubscriptionController with improved caching and date calculation
 
-    # ---------------------------
-    # Creación de inscripción
-    # ---------------------------
-    def create_enrollment(self, form_data: Dict[str, Any]) -> None:
-        """
-        Crea inscripción completa (miembro + suscripción + pago).
-        form_data: dict con datos limpios desde el dialog.
-        """
-        if not self.members_service:
-            self.enrollment_error.emit("Servicio no disponible")
-            return
-
-        self._cancel_current_op()
-
-        try:
-            # form_data is now in flat format matching CreateMemberEnrollmentInput
-            # Just pass through the fields directly
-            service_kwargs: Dict[str, Any] = {
-                "full_name": form_data.get("full_name"),
-                "email": form_data.get("email"),
-                "phone_number": form_data.get("phone_number"),
-                "plan_id": form_data.get("plan_id"),
-                "session_id": form_data.get("session_id"),
-                "start_at": form_data.get("start_at"),
-                "payment_method": form_data.get("payment_method"),
-                "payment_amount": form_data.get("payment_amount"),
-                "payment_status": form_data.get("payment_status", "COMPLETED"),
-            }
-
-            # Opcionales para que el backend cree standing bookings + sesiones como en renovacin
-            if form_data.get("template_id") is not None:
-                service_kwargs["template_id"] = form_data.get("template_id")
-            if form_data.get("seat_id") is not None:
-                service_kwargs["seat_id"] = form_data.get("seat_id")
-
-            # Quick required check
-            req = [
-                ("full_name", service_kwargs.get("full_name")),
-                ("plan_id", service_kwargs.get("plan_id")),
-                ("start_at", service_kwargs.get("start_at")),
-                ("payment_method", service_kwargs.get("payment_method")),
-                ("payment_amount", service_kwargs.get("payment_amount")),
-            ]
-            missing = [k for k, v in req if v in (None, "")]
-            if service_kwargs.get("payment_amount") in (None, 0, 0.0):
-                if "payment_amount" not in missing:
-                    missing.append("payment_amount")
-            if missing:
-                self.enrollment_error.emit(f"Faltan campos requeridos: {', '.join(missing)}")
-                return
-
-            # Flag: si enviamos template_id, el backend crea standing bookings/sesiones
-
-            self._current_operation = self._execute_authenticated_operation(
-                self.members_service,
-                "create_member_enrollment",
-                self._on_enrollment_success,
-                self._on_enrollment_error,
-                track=False,
-                **service_kwargs
-            )
-        except Exception as e:
-            logger.error(f"Error creating enrollment operation: {e}")
-            self.enrollment_error.emit("No se pudo crear la inscripción")
-
     def _validate_specific_fields(self, form_data: Dict[str, Any]) -> Optional[str]:
         """
         Validate fields specific to new subscription enrollment.
@@ -161,20 +83,19 @@ class NewSubscriptionController(BaseSubscriptionController):
             return "Error de validación"
 
     def create_subscription_operation(self, form_data: Dict[str, Any]) -> None:
-        """Create the new subscription enrollment operation."""
-        self.create_enrollment(form_data)
+        """The alta is no longer submitted from here.
+
+        NewSubscriptionDialog only builds a ``membership_new`` line; the POS
+        checkout charges it with ``createSale`` so the payment lands in the open
+        caja and in the corte (``createMemberEnrollment`` bypassed both).
+        """
+        raise NotImplementedError("El alta se cobra desde «Cobrar» (POS).")
 
     def cleanup(self) -> None:
         """Cancela operaciones activas (llamar en closeEvent de la vista)."""
         try:
             # Cancel new subscription specific operations
             self._cancel_current_op()
-
-            # Clear created entities
-            self.created_member = None
-            self.created_subscription = None
-            self.created_payment = None
-            self.created_standing_booking = None
 
             # Clear group booking state
             self._group_booking_results = None
@@ -208,23 +129,6 @@ class NewSubscriptionController(BaseSubscriptionController):
     # Handlers de señales (common ones now inherited from BaseSubscriptionController)
     # ---------------------------
     # Note: Plans, templates, and seats handlers now inherited from base class
-
-    @Slot(dict)
-    def _on_enrollment_success(self, result: Dict[str, Any]) -> None:
-        """
-        Espera un dict con llaves:
-          - member
-          - subscription
-          - payment
-        """
-        self.created_member = result.get("member")
-        self.created_subscription = result.get("subscription")
-        self.created_payment = result.get("payment")
-        self.enrollment_success.emit(result)
-
-    @Slot(str)
-    def _on_enrollment_error(self, error: str) -> None:
-        self.enrollment_error.emit(error or "No se pudo crear la inscripción")
 
     @Slot(str)
     def _on_standing_booking_error(self, error: str) -> None:
