@@ -7,7 +7,6 @@ from dataclasses import replace
 from typing import Any, Dict, Optional
 
 from PySide6.QtCore import QObject, Signal, Slot
-from PySide6.QtWidgets import QDialog
 
 from ..viewmodels.members_state import (
     BasicInfoPayload,
@@ -17,7 +16,6 @@ from ..viewmodels.members_state import (
     map_members,
 )
 from ..core.logging import get_logger
-from ..views.dialogs.new_subscription_dialog import NewSubscriptionDialog
 from .base_controller import BaseController
 
 
@@ -138,36 +136,6 @@ class MembersController(BaseController):
     def get_member_detail(self, member_id: Optional[int]) -> MemberDetailState:
         summary = next((item for item in self._state.members if item.member_id == member_id), None)
         return MemberDetailState.from_summary(summary)
-
-    def handle_new_member_request(self) -> None:
-        """Handle request to create a new member by opening the subscription dialog."""
-        logger.info("Opening new subscription dialog")
-
-        if not self._members_service:
-            logger.error("Members service not available for new member creation")
-            self.error_occurred.emit("Servicio no disponible")
-            return
-
-        # Create controller first, then pass to dialog
-        from ..controllers.new_subscription_controller import NewSubscriptionController
-        controller = NewSubscriptionController(
-            members_service=self._members_service,
-            standing_bookings_service=self._standing_bookings_service,
-            parent=self
-        )
-
-        dialog = NewSubscriptionDialog(
-            controller=controller,
-            parent=self.parent()
-        )
-
-        result = dialog.exec()
-        if result == QDialog.DialogCode.Accepted:
-            logger.info("New member subscription created successfully")
-            # Refresh the members list to show the new member
-            self.refresh_members()
-        else:
-            logger.debug("New member subscription dialog was canceled")
 
     def update_basic_info(self, member_id: int, payload: BasicInfoPayload) -> None:
         """Update base member information via service."""
